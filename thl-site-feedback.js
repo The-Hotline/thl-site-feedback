@@ -2,8 +2,8 @@
 // National Domestic Violence Hotline Site Feedback Widget
 // author: Chad Cleveland | National Domestic Violence Hotline | TheHotline.org
 
-// Last Modified: '2026-07-31 10:16';
-const thl_siteFeedbackLastModified = '2026-07-31 10:16';
+// Last Modified: '2026-12-28 09:21';
+const thl_siteFeedbackLastModified = '2026-12-28 09:21';
 
 /*
 Copyright (c) Effective as of timestamp above. National Domestic Violence Hotline.
@@ -30,7 +30,7 @@ const THL_SITE_FEEDBACK_OVERALL_FEEDBACK_LABEL_ES = "En general, ¿encontró lo 
 thl_initFeedback();
 function thl_initFeedback() {
     let thl_siteFeedbackLang = "en";
-    if(location.hostname.includes("espanol.") || location.href.includes("lang=es")) {
+    if (location.hostname.includes("espanol.") || location.href.includes("lang=es")) {
         thl_siteFeedbackLang = "es";
     }
     let thankYouMessage = thl_siteFeedbackLang === "es" ? THL_SITE_FEEDBACK_THANK_YOU_MESSAGE_ES : THL_SITE_FEEDBACK_THANK_YOU_MESSAGE_EN;
@@ -49,81 +49,86 @@ function thl_initFeedback() {
     const btnColor = resolveColor("btn-color", "#a93e92");
     const btnHoverColor = resolveColor("btn-hover-color", "#e498f5");
 
+    // I only send clicks to a path on the site's own domain, e.g. ?endpoint=/thl-feedback
+    const endpointParam = params.get("endpoint");
+    const feedbackEndpoint = endpointParam && /^\/(?!\/)/.test(endpointParam) ? endpointParam : null;
+
     const svgCss = extractPathDCss(THL_SITE_FEEDBACK_THUMB_SVG, "#thl-site-feedback");
 
     // --- Base styles ---
     const style = document.createElement("style");
-    style.textContent = `
-        #thl-site-feedback {
-            background: #e2bdfc;
-            margin: 0;
-            width: 100%;
-            font-weight: 300;
-            color: #333132;
-            padding: 10px;
-        }
-        #thl-site-feedback .thl-site-feedback-group {
-            width: 800px;
-            max-width: calc(100% - 0px);
-            margin: 0 auto;
-            min-height: 36px;
-            display: flex;
-            justify-content: center;
-            text-align: center;
-            align-items: center;
-            line-height: 1.3;
-        }
-        #thl-site-feedback .thl-site-feedback-label {
-            padding: 9px 0;
-        }
-        #thl-site-feedback button.thl-thumbs-up,
-        #thl-site-feedback button.thl-thumbs-down {
-            padding: 3px !important;
-            margin: 0 5px !important;
-            height: 30px;
-            width: 30px;
-            border-radius: 30px;
-            flex-shrink: 0;
-            background-color: transparent;
-            border: none;
-            cursor: pointer;
-        }
-        #thl-site-feedback button.thl-thumbs-up:hover,
-        #thl-site-feedback button.thl-thumbs-down:hover {
-            background-color: #e498f5;
-        }
-        #thl-site-feedback .thl-svg-thumb-path-1 {
-            fill: none;
-            stroke: #a93e92;
-            stroke-linejoin: round;
-            stroke-width: 2px;
-        }
-        #thl-site-feedback .thl-svg-thumb-path-2 {
-            fill: #a93e92;
-        }
-        .thl-thumbs-down {
-            transform: scale(1, -1);
-        }
-    ` + svgCss;
+    style.textContent =
+        `
+            #thl-site-feedback {
+                background: #e2bdfc;
+                margin: 0;
+                width: 100%;
+                font-weight: 300;
+                color: #333132;
+                padding: 10px;
+            }
+            #thl-site-feedback .thl-site-feedback-group {
+                width: 800px;
+                max-width: calc(100% - 0px);
+                margin: 0 auto;
+                min-height: 36px;
+                display: flex;
+                justify-content: center;
+                text-align: center;
+                align-items: center;
+                line-height: 1.3;
+            }
+            #thl-site-feedback .thl-site-feedback-label {
+                padding: 9px 0;
+            }
+            #thl-site-feedback button.thl-thumbs-up,
+            #thl-site-feedback button.thl-thumbs-down {
+                padding: 3px !important;
+                margin: 0 5px !important;
+                height: 30px;
+                width: 30px;
+                border-radius: 30px;
+                flex-shrink: 0;
+                background-color: transparent;
+                border: none;
+                cursor: pointer;
+            }
+            #thl-site-feedback button.thl-thumbs-up:hover,
+            #thl-site-feedback button.thl-thumbs-down:hover {
+                background-color: #e498f5;
+            }
+            #thl-site-feedback .thl-svg-thumb-path-1 {
+                fill: none;
+                stroke: #a93e92;
+                stroke-linejoin: round;
+                stroke-width: 2px;
+            }
+            #thl-site-feedback .thl-svg-thumb-path-2 {
+                fill: #a93e92;
+            }
+            .thl-thumbs-down {
+                transform: scale(1, -1);
+            }
+        ` + svgCss;
     document.head.appendChild(style);
 
     // --- Color overrides ---
     const overrideStyle = document.createElement("style");
     overrideStyle.textContent = `
-        #thl-site-feedback {
-            background: ${bgColor};
-        }
-        #thl-site-feedback button.thl-thumbs-up:hover,
-        #thl-site-feedback button.thl-thumbs-down:hover {
-            background-color: ${btnHoverColor};
-        }
-        #thl-site-feedback .thl-svg-thumb-path-1 {
-            stroke: ${btnColor};
-        }
-        #thl-site-feedback .thl-svg-thumb-path-2 {
-            fill: ${btnColor};
-        }
-    `;
+            #thl-site-feedback {
+                background: ${bgColor};
+            }
+            #thl-site-feedback button.thl-thumbs-up:hover,
+            #thl-site-feedback button.thl-thumbs-down:hover {
+                background-color: ${btnHoverColor};
+            }
+            #thl-site-feedback .thl-svg-thumb-path-1 {
+                stroke: ${btnColor};
+            }
+            #thl-site-feedback .thl-svg-thumb-path-2 {
+                fill: ${btnColor};
+            }
+        `;
     document.head.appendChild(overrideStyle);
 
     const CONTAINER_ID = "thl-site-feedback";
@@ -185,13 +190,23 @@ function thl_initFeedback() {
             btn.addEventListener("click", function () {
                 const value = btn === yesEle ? "yes" : "no";
 
-                // Fire GTM event
-                dataLayer.push({
+                // I still push to GTM on sites that have it, and skip it on sites that don't
+                window.dataLayer?.push({
                     event: eventName,
                     feedback_value: value,
                     page_path: window.location.pathname
                 });
-                
+
+                // I send the click to the site's own endpoint, if it set one up
+                if (feedbackEndpoint) {
+                    const clickDetails = new URLSearchParams({
+                        event: eventName,
+                        value,
+                        page: window.location.pathname
+                    });
+                    navigator.sendBeacon(`${feedbackEndpoint}?${clickDetails}`);
+                }
+
                 // Visual confirmation — disable both buttons, mark selection
                 yesEle.remove();
                 noEle.remove();
@@ -216,8 +231,8 @@ function extractPathDCss(svgString, containerSelector) {
     const doc = new DOMParser().parseFromString(svgString, "image/svg+xml");
     const paths = doc.querySelectorAll("path[class][d]");
     let css = "";
-    paths.forEach(path => {
-        const classSelector = [...path.classList].map(c => `.${c}`).join("");
+    paths.forEach((path) => {
+        const classSelector = [...path.classList].map((c) => `.${c}`).join("");
         const d = path.getAttribute("d");
         css += `${containerSelector} ${classSelector} { d: path("${d}"); }\n`;
     });
