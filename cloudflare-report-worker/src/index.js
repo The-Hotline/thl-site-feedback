@@ -3,7 +3,7 @@
 // National Domestic Violence Hotline Site Feedback Widget
 // author: Chad Cleveland | National Domestic Violence Hotline | TheHotline.org
 
-// Last Modified: '2026-12-30 09:04';
+// Last Modified: '2026-12-30 11:01';
 
 /*
 Copyright (c) Effective as of timestamp above. National Domestic Violence Hotline.
@@ -18,11 +18,12 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 // ---------- Password Settings ----------
 
-const MIN_PASSWORD_LENGTH = 12;
+const MIN_PASSWORD_LENGTH = 20;
 const REPORT_DEFAULT_DAYS = 90;
 const REPORT_DEFAULT_MIN_RESPONSES = 5;
-const REPORT_MAX_PAGES = 50;
+const REPORT_MAX_PAGES = 5;
 
+// The report shows the questions in this order, from left to right
 const QUESTION_LABELS = {
     page_feedback: "Was this specific page helpful?",
     overall_feedback: "Overall, did you find what you were looking for today?"
@@ -134,6 +135,7 @@ function readReportFilters(searchParams) {
         startDate,
         endDate,
         site: searchParams.get("site") || "",
+        pageSearch: (searchParams.get("page") || "").trim(),
         minResponses: minResponses >= 1 ? minResponses : REPORT_DEFAULT_MIN_RESPONSES
     };
 }
@@ -168,7 +170,12 @@ async function loadCounts(env, filters) {
 
     // Keep the chosen site in the list, even if it has no clicks in this date range
     const sites = [...new Set([...results.map((row) => row.site), filters.site])].filter(Boolean).sort();
-    const rows = filters.site ? results.filter((row) => row.site === filters.site) : results;
+
+    // I match any part of the page path, and ignore upper and lower case
+    const pageSearch = filters.pageSearch.toLowerCase();
+    const rows = results.filter((row) =>
+        (!filters.site || row.site === filters.site) && row.page.toLowerCase().includes(pageSearch)
+    );
     return { sites, rows };
 }
 
@@ -193,7 +200,8 @@ async function createReportResponse(env, filters) {
 
     const pagesToReview = sumCountsBy(rows.filter((row) => row.event === "page_feedback"), ["site", "page"])
         .filter((row) => row.no_count > 0 && row.yes_count + row.no_count >= filters.minResponses)
-        .sort((a, b) => b.no_count - a.no_count || a.yes_count - b.yes_count)
+        // Lowest percent yes first. If pages tie, the one with more "no" answers goes first.
+        .sort((a, b) => getShareYes(a) - getShareYes(b) || b.no_count - a.no_count)
         .slice(0, REPORT_MAX_PAGES);
 
     const html = renderReport({
@@ -219,9 +227,9 @@ async function createReportResponse(env, filters) {
 async function createCsvResponse(env, filters) {
     const { rows: counts } = await loadCounts(env, filters);
 
-    const header = ["month", "site", "question", "page", "yes", "no", "percent_yes"];
+    const header = ["site", "question", "page", "yes", "no", "percent_yes", "month"];
     const rows = counts.map((row) => [
-        row.month, row.site, row.event, row.page, row.yes_count, row.no_count, getPercentYes(row)
+        row.site, row.event, row.page, row.yes_count, row.no_count, getPercentYes(row), row.month
     ]);
     const csv = [header, ...rows]
         .map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(","))
@@ -236,8 +244,13 @@ async function createCsvResponse(env, filters) {
     });
 }
 
-function getPercentYes({ yes_count, no_count }) {
-    return Math.round((100 * yes_count) / (yes_count + no_count));
+// I sort with this unrounded number, so 33.4% and 32.6% don't count as a tie
+function getShareYes({ yes_count, no_count }) {
+    return yes_count / (yes_count + no_count);
+}
+
+function getPercentYes(counts) {
+    return Math.round(100 * getShareYes(counts));
 }
 
 // Page paths come from public requests, so escape everything before adding it to the HTML
@@ -312,28 +325,29 @@ function renderReport({ filters, sites, totals, months, pages }) {
     }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
-    main { max-width: 960px; margin: 0 auto; padding: 32px 16px 64px; }
-    h1 { margin: 0 0 16px; font-size: 28px; line-height: 1.2; }
-    h2 { margin: 0; font-size: 18px; line-height: 1.3; }
+    main { max-width: 960px; margin: 0 auto; padding: 20px 16px 32px; }
+    h1 { margin: 0 0 12px; font-size: 20px; line-height: 1.2; }
+    h2 { margin: 0; font-size: 16px; line-height: 1.3; }
     p { margin: 0; }
     a { color: inherit; }
-    form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+    form { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; }
     label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
-    input, select, button { min-height: 40px; padding: 6px 10px; border: 1px solid var(--muted); border-radius: 6px;
+    label.full { flex-basis: 100%; }
+    input, select, button { height: 36px; padding: 4px 10px; border: 1px solid var(--muted); border-radius: 6px;
         background: var(--surface); color: var(--text); font: inherit; }
     input[type="number"] { width: 100px; }
     button { cursor: pointer; }
     button.primary { background: var(--text); border-color: var(--text); color: var(--surface); }
-    section { margin-top: 40px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 24px; }
-    .card { padding: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
-    .card h2 { font-size: 16px; font-weight: 500; }
-    .big { margin-top: 8px; font-size: 36px; font-weight: 600; line-height: 1.2; }
+    section { margin-top: 24px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
+    .card { padding: 12px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+    .card h2 { font-size: 15px; font-weight: 500; }
+    .big { margin-top: 4px; font-size: 25px; font-weight: 600; line-height: 1.2; }
     .muted { color: var(--muted); font-size: 14px; font-weight: 400; }
     .site { display: block; }
-    .table { margin-top: 12px; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+    .table { margin-top: 8px; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
     table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 10px 16px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
+    th, td { padding: 6px 16px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
     thead th { border-top: 0; font-size: 14px; color: var(--muted); font-weight: 500; }
     tbody th { font-weight: 500; overflow-wrap: anywhere; min-width: 120px; }
     .count { text-align: right; font-variant-numeric: tabular-nums; }
@@ -343,7 +357,7 @@ function renderReport({ filters, sites, totals, months, pages }) {
     .number { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
     .empty { margin-top: 12px; }
     @media (max-width: 600px) {
-        th, td { padding: 10px 8px; }
+        th, td { padding: 6px 8px; }
         .track { width: 32px; }
     }
 </style>
@@ -356,33 +370,31 @@ function renderReport({ filters, sites, totals, months, pages }) {
         <label>To <input type="date" name="end" value="${filters.endDate}"></label>
         <label>Site <select name="site"><option value="">All sites</option>${siteOptions}</select></label>
         <label>Minimum responses <input type="number" name="min" min="1" value="${filters.minResponses}"></label>
-        <button class="primary" type="submit">Show</button>
-        <button type="submit" name="format" value="csv">Download CSV</button>
+        <button class="primary" type="submit">Update</button>
+        <button type="submit" name="format" value="csv">Download Data</button>
+        <label class="full">Search pages <input type="search" name="page" value="${escapeHtml(filters.pageSearch)}" placeholder="/get-help"></label>
     </form>
 
     <div class="cards">${totalCards}</div>
 
     <section>
         <h2>Pages to review</h2>
-        <p class="muted">Pages with the most &ldquo;no&rdquo; answers to &ldquo;${QUESTION_LABELS.page_feedback}&rdquo;,
-            with at least ${filters.minResponses} ${filters.minResponses === 1 ? "response" : "responses"}. Shows up to ${REPORT_MAX_PAGES} pages.</p>
         ${pageRows
             ? `<div class="table"><table>
                 <thead><tr><th scope="col">Page</th><th scope="col" class="count">No</th><th scope="col" class="count">Yes</th><th scope="col">Percent yes</th></tr></thead>
                 <tbody>${pageRows}</tbody>
             </table></div>`
-            : '<p class="empty">No pages match. Try a lower minimum or a longer date range.</p>'}
+            : '<p class="empty">No pages with a &ldquo;no&rdquo; answer match. Try a different page search, a lower minimum, or a longer date range.</p>'}
     </section>
 
     <section>
         <h2>Percent yes by month</h2>
-        <p class="muted">Months use UTC, so clicks late in the evening may count toward the next day.</p>
         ${monthRows
             ? `<div class="table"><table>
                 <thead><tr><th scope="col">Month</th>${events.map((event) => `<th scope="col">${QUESTION_LABELS[event]}</th>`).join("")}</tr></thead>
                 <tbody>${monthRows}</tbody>
             </table></div>`
-            : '<p class="empty">No responses in this date range.</p>'}
+            : '<p class="empty">No responses match these filters.</p>'}
     </section>
 </main>
 </body>
