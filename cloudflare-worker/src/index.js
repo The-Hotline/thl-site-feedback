@@ -1,9 +1,8 @@
 // Site Feedback Worker
-// JavaScript file
 // National Domestic Violence Hotline Site Feedback Widget
 // author: Chad Cleveland | National Domestic Violence Hotline | TheHotline.org
 
-// Last Modified: '2026-12-30 08:48';
+// Last Modified: '2026-12-30 14:02';
 
 /*
 Copyright (c) Effective as of timestamp above. National Domestic Violence Hotline.

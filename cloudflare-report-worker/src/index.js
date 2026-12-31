@@ -3,7 +3,7 @@
 // National Domestic Violence Hotline Site Feedback Widget
 // author: Chad Cleveland | National Domestic Violence Hotline | TheHotline.org
 
-// Last Modified: '2026-12-30 11:01';
+// Last Modified: '2026-12-31 08:38';
 
 /*
 Copyright (c) Effective as of timestamp above. National Domestic Violence Hotline.
@@ -16,22 +16,28 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 */
 
-// ---------- Password Settings ----------
+// ---------- Settings ----------
 
 const MIN_PASSWORD_LENGTH = 20;
-const REPORT_DEFAULT_DAYS = 90;
 const REPORT_DEFAULT_MIN_RESPONSES = 5;
-const REPORT_MAX_PAGES = 5;
+const REPORT_MAX_PAGES = 20;
+const MONTHS_PER_PAGE = 12;
+const LOW_PERCENT = 20; // Months below this are red
 
-// The report shows the questions in this order, from left to right
-const QUESTION_LABELS = {
-    page_feedback: "Was this specific page helpful?",
-    overall_feedback: "Overall, did you find what you were looking for today?"
-};
+// These stand in for an empty date field
+const EARLIEST_DATE = "0001-01-01";
+const LATEST_DATE = "9998-12-31";
+
+const OVERALL_QUESTION = "Overall, did you find what you were looking for today?";
+
+// Each question has its own "Use imported data" checkbox. They only show up if the database has imported clicks.
+const QUESTIONS = ["overall_feedback", "page_feedback"];
+const IMPORTED_DATA_COOKIE = "hide_imported";
+const COOKIE_MAX_AGE = 60 * 60 * 24 * 9999; // Browsers shorten this to their own limit, like 400 days in Chrome. Each visit starts it over.
 
 export default {
     async fetch(request, env, ctx) {
-        if (request.method !== "GET") {
+        if (request.method !== "GET" && request.method !== "POST") {
             return new Response("Method not allowed", { status: 405 });
         }
 
@@ -46,13 +52,24 @@ export default {
             return deniedResponse;
         }
 
+        // The only POST requests are from the "Mark as edited" and "Undo" buttons
+        if (request.method === "POST") {
+            return await savePageEdit(request, requestUrl, env);
+        }
+
+        const hiddenImports = readHiddenImports(request);
+        const toggledQuestion = requestUrl.searchParams.get("toggle");
+        if (QUESTIONS.includes(toggledQuestion)) {
+            return createToggleResponse(requestUrl, hiddenImports, toggledQuestion);
+        }
+
         const filters = readReportFilters(requestUrl.searchParams);
 
         try {
             if (requestUrl.searchParams.get("format") === "csv") {
-                return await createCsvResponse(env, filters);
+                return await createCsvResponse(env, filters, hiddenImports);
             }
-            return await createReportResponse(env, filters);
+            return await createReportResponse(env, filters, hiddenImports);
         } catch (error) {
             console.error("Could not load the report:", error.message);
             return new Response("Could not load the report. Check that the DB binding is set up.", { status: 500 });
@@ -116,16 +133,144 @@ async function isSamePassword(enteredPassword, realPassword) {
     return crypto.subtle.timingSafeEqual(enteredHash, realHash);
 }
 
-// ---------- Report ----------
+// ---------- Use imported data ----------
+
+// Imported clicks have negative ids. The cookie lists the questions this person hid them for, like "page_feedback".
+function readHiddenImports(request) {
+    const cookies = (request.headers.get("Cookie") || "").split(";").map((cookie) => cookie.trim());
+    const savedCookie = cookies.find((cookie) => cookie.startsWith(`${IMPORTED_DATA_COOKIE}=`)) || "";
+    const savedQuestions = savedCookie.slice(IMPORTED_DATA_COOKIE.length + 1).split(".");
+    return QUESTIONS.filter((question) => savedQuestions.includes(question));
+}
+
+function createCookieHeader(hiddenImports) {
+    return `${IMPORTED_DATA_COOKIE}=${hiddenImports.join(".")}; Max-Age=${COOKIE_MAX_AGE}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+}
+
+// Save the new choice, then go back to the report. The redirect drops "toggle" from the address, so reloading doesn't flip it again.
+function createToggleResponse(requestUrl, hiddenImports, toggledQuestion) {
+    const newHiddenImports = hiddenImports.includes(toggledQuestion)
+        ? hiddenImports.filter((question) => question !== toggledQuestion)
+        : [...hiddenImports, toggledQuestion];
+
+    const reportUrl = new URL(requestUrl);
+    reportUrl.searchParams.delete("toggle");
+    reportUrl.hash = toggledQuestion;
+
+    return new Response(null, {
+        status: 303,
+        headers: {
+            "Location": reportUrl.href,
+            "Set-Cookie": createCookieHeader(newHiddenImports),
+            "Cache-Control": "no-store"
+        }
+    });
+}
+
+async function hasImportedClicks(env) {
+    return (await env.DB.prepare("SELECT id FROM feedback_clicks WHERE id < 0 LIMIT 1").first()) !== null;
+}
+
+// ---------- Edited pages ----------
+
+// The page_edits table is optional. Without it, the report works the same, but nobody can mark pages as edited.
+async function loadPageEdits(env) {
+    try {
+        const { results } = await env.DB
+            .prepare("SELECT site, page, edited_on FROM page_edits ORDER BY edited_on DESC, site, page")
+            .all();
+        return { canEdit: true, pageEdits: results };
+    } catch (error) {
+        if (error.message.includes("no such table")) {
+            return { canEdit: false, pageEdits: [] };
+        }
+        throw error;
+    }
+}
+
+async function savePageEdit(request, requestUrl, env) {
+    // Browsers set this header themselves. It keeps other websites from sending this form for someone who is logged in.
+    if (request.headers.get("Sec-Fetch-Site") !== "same-origin") {
+        return createTextResponse("This change has to come from the report page.", 403);
+    }
+
+    try {
+        const form = await request.formData();
+        const site = String(form.get("site") || "");
+        const page = String(form.get("page") || "");
+        const editedOn = readDate(form.get("edited_on"));
+
+        if (!site || !page.startsWith("/")) {
+            return createTextResponse("The site or page is missing. Go back to the report, and try again.", 400);
+        }
+
+        if (form.get("action") === "undo") {
+            await env.DB.prepare("DELETE FROM page_edits WHERE site = ?1 AND page = ?2").bind(site, page).run();
+        } else {
+            if (!editedOn || editedOn > formatDate(new Date())) {
+                return createTextResponse("Enter a date that isn't in the future. Go back to the report, and try again.", 400);
+            }
+            // Marking a page again replaces its old date
+            await env.DB
+                .prepare(`
+                    INSERT INTO page_edits (site, page, edited_on) VALUES (?1, ?2, ?3)
+                    ON CONFLICT (site, page) DO UPDATE SET edited_on = excluded.edited_on`)
+                .bind(site, page, editedOn)
+                .run();
+        }
+    } catch (error) {
+        console.error("Could not save the page edit:", error.message);
+        return createTextResponse("Could not save this change. Check that the page_edits table was created.", 500);
+    }
+
+    // Go back to the report with the same filters
+    const reportUrl = new URL(requestUrl);
+    reportUrl.hash = "page_feedback";
+    return new Response(null, { status: 303, headers: { "Location": reportUrl.href, "Cache-Control": "no-store" } });
+}
+
+// ---------- Dates and filters ----------
+
+function formatDate(date) {
+    return date.toISOString().slice(0, 10);
+}
+
+// The first day of a month, counting back from this month. 0 is this month, and 1 is last month.
+function getMonthStart(monthsAgo) {
+    const today = new Date();
+    return new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - monthsAgo, 1));
+}
+
+// The first day of a range that ends today. Today counts as one of the days.
+function getRangeStart(days) {
+    const date = new Date();
+    date.setUTCDate(date.getUTCDate() - (days - 1));
+    return formatDate(date);
+}
+
+// The date buttons
+function getQuickRanges() {
+    const today = formatDate(new Date());
+    return [
+        { name: "all", label: "All time", startDate: "", endDate: "" },
+        { name: "30-days", label: "Last 30 days", startDate: getRangeStart(30), endDate: today },
+        { name: "91-days", label: "Last 91 days", startDate: getRangeStart(91), endDate: today },
+        { name: "365-days", label: "Last 365 days", startDate: getRangeStart(365), endDate: today }
+    ];
+}
+
+// An empty date means there is no limit on that side
+function readDate(value) {
+    const isDate = /^\d{4}-\d{2}-\d{2}$/.test(value || "") && !Number.isNaN(Date.parse(value));
+    return isDate ? value : "";
+}
 
 function readReportFilters(searchParams) {
-    const today = new Date();
-    const defaultStart = new Date(today);
-    defaultStart.setUTCDate(defaultStart.getUTCDate() - (REPORT_DEFAULT_DAYS - 1));
-
-    let startDate = readDate(searchParams.get("start"), formatDate(defaultStart));
-    let endDate = readDate(searchParams.get("end"), formatDate(today));
-    if (startDate > endDate) {
+    // A date button replaces whatever is in the date fields
+    const quickRange = getQuickRanges().find((range) => range.name === searchParams.get("range"));
+    let startDate = quickRange ? quickRange.startDate : readDate(searchParams.get("start"));
+    let endDate = quickRange ? quickRange.endDate : readDate(searchParams.get("end"));
+    if (startDate && endDate && startDate > endDate) {
         [startDate, endDate] = [endDate, startDate];
     }
 
@@ -140,43 +285,70 @@ function readReportFilters(searchParams) {
     };
 }
 
-function formatDate(date) {
-    return date.toISOString().slice(0, 10);
-}
+// ---------- Counts ----------
 
-// Use the fallback if the date is missing or isn't a real date
-function readDate(value, fallback) {
-    const isDate = /^\d{4}-\d{2}-\d{2}$/.test(value || "") && !Number.isNaN(Date.parse(value));
-    return isDate ? value : fallback;
-}
+async function loadCounts(env, startDate, endDate, hiddenImports, canEdit) {
+    // Clicks on the day of an edit count as before it, because we don't know what time the page changed
+    const editJoin = canEdit ? "LEFT JOIN page_edits AS edits ON edits.site = clicks.site AND edits.page = clicks.page" : "";
+    const isBeforeEdit = canEdit ? "COALESCE(clicks.clicked_at < date(edits.edited_on, '+1 day'), 0)" : "0";
 
-// Load the counts for the date range with one query, to keep database reads low
-async function loadCounts(env, filters) {
     const { results } = await env.DB
         .prepare(`
             SELECT
-                strftime('%Y-%m', clicked_at) AS month,
+                strftime('%Y-%m', clicks.clicked_at) AS month,
+                clicks.site,
+                clicks.event,
+                clicks.page,
+                clicks.id < 0 AS is_imported,
+                ${isBeforeEdit} AS is_before_edit,
+                SUM(clicks.value = 'yes') AS yes_count,
+                SUM(clicks.value = 'no') AS no_count
+            FROM feedback_clicks AS clicks
+            ${editJoin}
+            WHERE clicks.clicked_at >= ?1 AND clicks.clicked_at < date(?2, '+1 day')
+            GROUP BY month, clicks.site, clicks.event, clicks.page, is_imported, is_before_edit
+            ORDER BY month DESC, clicks.site, clicks.event, clicks.page`)
+        .bind(startDate || EARLIEST_DATE, endDate || LATEST_DATE)
+        .all();
+
+    return sumCountsBy(removeHiddenImports(results, hiddenImports), ["month", "site", "event", "page", "is_before_edit"]);
+}
+
+// The download has one row for each click
+async function loadClicks(env, startDate, endDate, hiddenImports) {
+    const { results } = await env.DB
+        .prepare(`
+            SELECT
+                id < 0 AS is_imported,
                 site,
                 event,
                 page,
-                SUM(value = 'yes') AS yes_count,
-                SUM(value = 'no') AS no_count
+                value,
+                strftime('%Y-%m', clicked_at) AS month
             FROM feedback_clicks
             WHERE clicked_at >= ?1 AND clicked_at < date(?2, '+1 day')
-            GROUP BY month, site, event, page
-            ORDER BY month DESC, site, event, page`)
-        .bind(filters.startDate, filters.endDate)
+            ORDER BY clicked_at DESC, id DESC`)
+        .bind(startDate || EARLIEST_DATE, endDate || LATEST_DATE)
         .all();
+    return removeHiddenImports(results, hiddenImports);
+}
 
-    // Keep the chosen site in the list, even if it has no clicks in this date range
-    const sites = [...new Set([...results.map((row) => row.site), filters.site])].filter(Boolean).sort();
+// Leave out imported clicks for the questions that have their checkbox off
+function removeHiddenImports(rows, hiddenImports) {
+    return rows.filter((row) => !row.is_imported || !hiddenImports.includes(row.event));
+}
 
-    // I match any part of the page path, and ignore upper and lower case
-    const pageSearch = filters.pageSearch.toLowerCase();
-    const rows = results.filter((row) =>
-        (!filters.site || row.site === filters.site) && row.page.toLowerCase().includes(pageSearch)
-    );
-    return { sites, rows };
+// I match any part of the page path, and ignore upper and lower case
+function filterByPage(rows, pageSearch) {
+    return rows.filter((row) => row.page.toLowerCase().includes(pageSearch.toLowerCase()));
+}
+
+function filterBySite(rows, site) {
+    return site ? rows.filter((row) => row.site === site) : rows;
+}
+
+function isSamePage(a, b) {
+    return a.site === b.site && a.page === b.page;
 }
 
 // Add up the yes and no counts for rows that have the same values in these fields
@@ -195,26 +367,66 @@ function sumCountsBy(rows, fields) {
     return [...groups.values()];
 }
 
-async function createReportResponse(env, filters) {
-    const { sites, rows } = await loadCounts(env, filters);
+// I sort with this unrounded number, so 33.4% and 32.6% don't count as a tie
+function getShareYes({ yes_count, no_count }) {
+    return yes_count / (yes_count + no_count);
+}
 
-    const pagesToReview = sumCountsBy(rows.filter((row) => row.event === "page_feedback"), ["site", "page"])
+function getPercentYes(counts) {
+    return Math.round(100 * getShareYes(counts));
+}
+
+// ---------- Report ----------
+
+async function createReportResponse(env, filters, hiddenImports) {
+    const { canEdit, pageEdits } = await loadPageEdits(env);
+
+    // The months inside each page always show the last 12, whatever the date fields say
+    const [allRows, recentRows, showCheckboxes] = await Promise.all([
+        loadCounts(env, filters.startDate, filters.endDate, hiddenImports, canEdit),
+        loadCounts(env, formatDate(getMonthStart(MONTHS_PER_PAGE - 1)), "", hiddenImports, canEdit),
+        hasImportedClicks(env)
+    ]);
+
+    // Keep the chosen site in the list, even if it has no clicks in this date range
+    const sites = [...new Set([...allRows.map((row) => row.site), filters.site])].filter(Boolean).sort();
+    const siteRows = filterBySite(allRows, filters.site);
+
+    // The page search doesn't change the overall score
+    const [overall] = sumCountsBy(siteRows.filter((row) => row.event === "overall_feedback"), ["event"]);
+
+    const pageRows = filterByPage(siteRows, filters.pageSearch).filter((row) => row.event === "page_feedback");
+    // An edited page starts over, so only count its clicks from after the edit
+    const pagesToReview = sumCountsBy(pageRows.filter((row) => !row.is_before_edit), ["site", "page"])
         .filter((row) => row.no_count > 0 && row.yes_count + row.no_count >= filters.minResponses)
         // Lowest percent yes first. If pages tie, the one with more "no" answers goes first.
         .sort((a, b) => getShareYes(a) - getShareYes(b) || b.no_count - a.no_count)
-        .slice(0, REPORT_MAX_PAGES);
+        .slice(0, REPORT_MAX_PAGES)
+        .map((page) => ({
+            ...page,
+            editedOn: pageEdits.find((edit) => isSamePage(edit, page))?.edited_on,
+            months: sumCountsBy(recentRows.filter((row) => row.event === "page_feedback" && isSamePage(row, page)), ["month"])
+        }));
+
+    // The before and after scores use all dates, so they don't change with the date fields
+    const shownEdits = filterByPage(filterBySite(pageEdits, filters.site), filters.pageSearch).slice(0, REPORT_MAX_PAGES);
+    const isAllTime = !filters.startDate && !filters.endDate;
+    const editRows = shownEdits.length === 0 || isAllTime ? allRows : await loadCounts(env, "", "", hiddenImports, canEdit);
+    const editedPages = shownEdits.map((edit) => {
+        const rows = editRows.filter((row) => row.event === "page_feedback" && isSamePage(row, edit));
+        const [before] = sumCountsBy(rows.filter((row) => row.is_before_edit), ["page"]);
+        const [after] = sumCountsBy(rows.filter((row) => !row.is_before_edit), ["page"]);
+        return { ...edit, before, after };
+    });
 
     const html = renderReport({
-        filters,
-        sites,
-        totals: sumCountsBy(rows, ["event"]),
-        months: sumCountsBy(rows, ["month", "event"]),
-        pages: pagesToReview
+        filters, sites, overall, pages: pagesToReview, editedPages, canEdit, hiddenImports, showCheckboxes
     });
 
     return new Response(html, {
         headers: {
             "Content-Type": "text/html; charset=utf-8",
+            "Set-Cookie": createCookieHeader(hiddenImports),
             "Cache-Control": "no-store",
             "X-Robots-Tag": "noindex",
             "Referrer-Policy": "no-referrer",
@@ -224,34 +436,34 @@ async function createReportResponse(env, filters) {
     });
 }
 
-async function createCsvResponse(env, filters) {
-    const { rows: counts } = await loadCounts(env, filters);
+async function createCsvResponse(env, filters, hiddenImports) {
+    const allClicks = await loadClicks(env, filters.startDate, filters.endDate, hiddenImports);
+    const clicks = filterByPage(filterBySite(allClicks, filters.site), filters.pageSearch);
 
-    const header = ["site", "question", "page", "yes", "no", "percent_yes", "month"];
-    const rows = counts.map((row) => [
-        row.site, row.event, row.page, row.yes_count, row.no_count, getPercentYes(row), row.month
+    // Each row is one click, so "yes" and "no" are 1 or 0. That way, they can be added up in a spreadsheet.
+    const header = ["site", "page", "question", "yes", "no", "month", "imported data"];
+    const rows = clicks.map((click) => [
+        click.site, click.page, click.event, Number(click.value === "yes"), Number(click.value === "no"), click.month,
+        click.is_imported ? "yes" : "no"
     ]);
     const csv = [header, ...rows]
         .map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(","))
         .join("\r\n");
 
+    const fileName = ["site-feedback", filters.startDate && `from-${filters.startDate}`, filters.endDate && `to-${filters.endDate}`]
+        .filter(Boolean)
+        .join("-");
+
     return new Response(csv, {
         headers: {
             "Content-Type": "text/csv; charset=utf-8",
-            "Content-Disposition": `attachment; filename="site-feedback-${filters.startDate}-to-${filters.endDate}.csv"`,
+            "Content-Disposition": `attachment; filename="${fileName}.csv"`,
             "Cache-Control": "no-store"
         }
     });
 }
 
-// I sort with this unrounded number, so 33.4% and 32.6% don't count as a tie
-function getShareYes({ yes_count, no_count }) {
-    return yes_count / (yes_count + no_count);
-}
-
-function getPercentYes(counts) {
-    return Math.round(100 * getShareYes(counts));
-}
+// ---------- HTML ----------
 
 // Page paths come from public requests, so escape everything before adding it to the HTML
 function escapeHtml(text) {
@@ -263,48 +475,120 @@ function escapeHtml(text) {
         .replaceAll("'", "&#39;");
 }
 
-function renderPercentCell(counts) {
-    if (!counts) {
-        return '<td class="muted">No responses</td>';
-    }
+function renderPercent(counts) {
     const percentYes = getPercentYes(counts);
-    const total = counts.yes_count + counts.no_count;
-    return `<td title="${counts.yes_count} yes, ${counts.no_count} no">
-        <div class="percent">
-            <span class="track"><span class="bar" style="width: ${percentYes}%"></span></span>
-            <span class="number">${percentYes}%</span>
-            <span class="muted">of ${total}</span>
-        </div>
-    </td>`;
+    return `<span class="percent">
+        <span class="track"><span class="bar" style="width: ${percentYes}%"></span></span>
+        <span class="number">${percentYes}%</span>
+        <span class="muted">of ${counts.yes_count + counts.no_count}</span>
+    </span>`;
 }
 
-function renderReport({ filters, sites, totals, months, pages }) {
-    const events = Object.keys(QUESTION_LABELS);
+function renderDateRange({ startDate, endDate }) {
+    if (startDate && endDate) {
+        return `${startDate} to ${endDate}`;
+    }
+    if (startDate) {
+        return `Since ${startDate}`;
+    }
+    return endDate ? `Through ${endDate}` : "All time";
+}
 
-    const totalCards = events.map((event) => {
-        const counts = totals.find((row) => row.event === event);
-        const result = counts
-            ? `<p class="big">${getPercentYes(counts)}% yes</p>
-               <p class="muted">${counts.yes_count} yes, ${counts.no_count} no</p>`
-            : '<p class="big">&ndash;</p><p class="muted">No responses</p>';
-        return `<div class="card"><h2>${QUESTION_LABELS[event]}</h2>${result}</div>`;
+// One page in the list. Selecting the row opens the last 12 months, from oldest to newest.
+function renderPage(page, canEdit) {
+    const months = Array.from({ length: MONTHS_PER_PAGE }, (_, index) =>
+        formatDate(getMonthStart(MONTHS_PER_PAGE - 1 - index)).slice(0, 7)
+    );
+
+    const monthCells = months.map((month) => {
+        const counts = page.months.find((row) => row.month === month);
+        if (!counts) {
+            return '<td class="muted">&ndash;</td>';
+        }
+        const percentYes = getPercentYes(counts);
+        const className = percentYes === 0 ? "zero" : percentYes < LOW_PERCENT ? "low" : "";
+        return `<td><span class="${className}">${percentYes}%</span> <span class="muted">of ${counts.yes_count + counts.no_count}</span></td>`;
     }).join("");
 
-    const monthNames = [...new Set(months.map((row) => row.month))];
-    const monthRows = monthNames.map((month) => {
-        const cells = events.map((event) =>
-            renderPercentCell(months.find((row) => row.month === month && row.event === event))
-        );
-        return `<tr><th scope="row">${month}</th>${cells.join("")}</tr>`;
-    }).join("");
+    const editForm = canEdit
+        ? `<form class="edit" method="post">
+            ${renderPageFields(page)}
+            <label>Edited this page? <input type="date" name="edited_on" value="${formatDate(new Date())}" max="${formatDate(new Date())}" required></label>
+            <button type="submit" name="action" value="mark">Mark as edited</button>
+        </form>`
+        : "";
+    const editNote = page.editedOn ? `<span class="muted site">Edited ${page.editedOn}. Only newer responses count here.</span>` : "";
 
-    const pageRows = pages.map((row) => `<tr>
-        <th scope="row"><a href="${escapeHtml(`https://${row.site}${row.page}`)}">${escapeHtml(row.page)}</a>
-            <span class="muted site">${escapeHtml(row.site)}</span></th>
-        <td class="count">${row.no_count}</td>
-        <td class="count">${row.yes_count}</td>
-        ${renderPercentCell(row)}
+    return `<details>
+        <summary class="columns">
+            <span class="path">${renderPageLink(page)}<span class="muted site">${escapeHtml(page.site)}</span>${editNote}</span>
+            <span class="count"><span class="hidden">No: </span>${page.no_count}</span>
+            <span class="count"><span class="hidden">Yes: </span>${page.yes_count}</span>
+            ${renderPercent(page)}
+        </summary>
+        <div class="months">
+            <table>
+                <thead><tr>${months.map((month) => `<th scope="col">${month}</th>`).join("")}</tr></thead>
+                <tbody><tr>${monthCells}</tr></tbody>
+            </table>
+        </div>
+        ${editForm}
+    </details>`;
+}
+
+// Opens the page in a new tab
+function renderPageLink({ site, page }) {
+    return `<a href="${escapeHtml(`https://${site}${page}`)}" target="_blank" rel="noopener">${escapeHtml(page)}</a>`;
+}
+
+// These tell the Worker which page a form is for
+function renderPageFields({ site, page }) {
+    return `<input type="hidden" name="site" value="${escapeHtml(site)}"><input type="hidden" name="page" value="${escapeHtml(page)}">`;
+}
+
+function renderEditedPages(editedPages) {
+    if (editedPages.length === 0) {
+        return "";
+    }
+
+    const renderScore = (counts) => counts
+        ? `${getPercentYes(counts)}% <span class="muted">of ${counts.yes_count + counts.no_count}</span>`
+        : '<span class="muted">No responses</span>';
+
+    const rows = editedPages.map((edit) => `<tr>
+        <th scope="row">${renderPageLink(edit)}<span class="muted site">${escapeHtml(edit.site)}</span></th>
+        <td>${edit.edited_on}</td>
+        <td>${renderScore(edit.before)}</td>
+        <td>${renderScore(edit.after)}</td>
+        <td><form method="post">${renderPageFields(edit)}<button type="submit" name="action" value="undo" aria-label="Undo: ${escapeHtml(edit.page)}">Undo</button></form></td>
     </tr>`).join("");
+
+    return `<section>
+        <h2>Recently edited</h2>
+        <p class="muted">Only responses from after the edit date count for these pages. They return to the list above when they have enough, and at least one is &ldquo;no.&rdquo;</p>
+        <div class="list box scroll"><table class="edits">
+            <thead><tr><th scope="col">Page</th><th scope="col">Edited</th><th scope="col">Yes before</th><th scope="col">Yes after</th><th scope="col"><span class="hidden">Undo</span></th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table></div>
+    </section>`;
+}
+
+function renderReport({ filters, sites, overall, pages, editedPages, canEdit, hiddenImports, showCheckboxes }) {
+    const overallResult = overall
+        ? `<p class="big">${getPercentYes(overall)}% yes</p>
+           <p class="muted">${overall.yes_count} yes, ${overall.no_count} no</p>`
+        : '<p class="big">&ndash;</p><p class="muted">No responses</p>';
+
+    const quickRangeButtons = getQuickRanges().map((range) => {
+        const isActive = range.startDate === filters.startDate && range.endDate === filters.endDate;
+        return `<button type="submit" name="range" value="${range.name}" aria-pressed="${isActive}">${range.label}</button>`;
+    }).join("");
+
+    // These are buttons that look and act like checkboxes, so they work right away without any scripts
+    const renderCheckbox = (question, groupName) => showCheckboxes
+        ? `<button class="checkbox" type="submit" name="toggle" value="${question}" role="checkbox"
+            aria-checked="${!hiddenImports.includes(question)}" aria-label="Use imported data: ${groupName}">Use imported data</button>`
+        : "";
 
     const siteOptions = sites.map((site) =>
         `<option value="${escapeHtml(site)}"${site === filters.site ? " selected" : ""}>${escapeHtml(site)}</option>`
@@ -318,10 +602,10 @@ function renderReport({ filters, sites, totals, months, pages }) {
 <title>Site feedback report</title>
 <style>
     :root { color-scheme: light dark; --surface: #ffffff; --page: #f7f5f8; --text: #252225; --muted: #655f66;
-        --line: #ddd7de; --accent: #a93e92; --track: #f0dfec; }
+        --line: #ddd7de; --accent: #a93e92; --track: #f0dfec; --low: #b3261e; --button: #e4dce6; --button-hover: #d6cbd9; }
     @media (prefers-color-scheme: dark) {
         :root { --surface: #211e22; --page: #171518; --text: #f0edf1; --muted: #aea6b0;
-            --line: #3d383f; --accent: #cf6bb9; --track: #45303f; }
+            --line: #3d383f; --accent: #cf6bb9; --track: #45303f; --low: #ff8f85; --button: #453f48; --button-hover: #554d58; }
     }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
@@ -330,72 +614,123 @@ function renderReport({ filters, sites, totals, months, pages }) {
     h2 { margin: 0; font-size: 16px; line-height: 1.3; }
     p { margin: 0; }
     a { color: inherit; }
-    form { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; }
+    section { margin-top: 24px; }
     label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
-    label.full { flex-basis: 100%; }
     input, select, button { height: 36px; padding: 4px 10px; border: 1px solid var(--muted); border-radius: 6px;
         background: var(--surface); color: var(--text); font: inherit; }
     input[type="number"] { width: 100px; }
-    button { cursor: pointer; }
-    button.primary { background: var(--text); border-color: var(--text); color: var(--surface); }
-    section { margin-top: 24px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px; }
-    .card { padding: 12px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
-    .card h2 { font-size: 15px; font-weight: 500; }
+    input[type="search"], select { width: 100%; }
+    button { padding: 4px 14px; background: var(--button); font-weight: 500; cursor: pointer; }
+    button:hover { background: var(--button-hover); }
+    button.primary, button.primary:hover { background: var(--text); color: var(--surface); }
+    button[aria-pressed="true"], button[aria-pressed="true"]:hover { background: var(--accent); color: var(--surface); }
+    button.checkbox, button.checkbox:hover { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0;
+        background: none; color: var(--muted); font-size: 14px; font-weight: 400; }
+    button.checkbox::before { content: ""; width: 16px; height: 16px; border: 1px solid var(--muted); border-radius: 3px;
+        font-size: 12px; line-height: 14px; text-align: center; }
+    button.checkbox[aria-checked="true"]::before { content: "\\2713"; background: var(--accent); border-color: var(--accent); color: var(--surface); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin-top: 12px; }
+    .quick { display: flex; flex-wrap: wrap; gap: 8px; }
+    .grow { flex: 1 1 220px; }
+    .top { align-items: center; justify-content: space-between; padding: 12px 16px; }
+    .top h2 { font-size: 15px; font-weight: 500; }
+    .box { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
     .big { margin-top: 4px; font-size: 25px; font-weight: 600; line-height: 1.2; }
     .muted { color: var(--muted); font-size: 14px; font-weight: 400; }
     .site { display: block; }
-    .table { margin-top: 8px; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 6px 16px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
-    thead th { border-top: 0; font-size: 14px; color: var(--muted); font-weight: 500; }
-    tbody th { font-weight: 500; overflow-wrap: anywhere; min-width: 120px; }
+    .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .list { margin-top: 12px; overflow: hidden; }
+    .columns { display: grid; grid-template-columns: minmax(0, 1fr) 48px 48px 200px; gap: 16px; padding: 6px 52px 6px 16px; }
+    .labels { font-size: 14px; color: var(--muted); }
     .count { text-align: right; font-variant-numeric: tabular-nums; }
-    .percent { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    details { border-top: 1px solid var(--line); }
+    summary { position: relative; cursor: pointer; list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: ""; position: absolute; right: 21px; top: 10px; width: 11px; height: 11px;
+        border: solid var(--text); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+    details[open] > summary::after { top: 16px; transform: rotate(225deg); }
+    summary:hover { background: var(--page); }
+    summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .path { overflow-wrap: anywhere; font-weight: 500; }
+    .percent { display: flex; align-items: center; gap: 8px; height: 24px; white-space: nowrap; }
     .track { width: 100px; height: 10px; background: var(--track); border-radius: 0 4px 4px 0; }
     .bar { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
     .number { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+    .months { padding: 4px 16px 14px; overflow-x: auto; font-size: 14px; }
+    table { width: 100%; border-collapse: collapse; }
+    caption { padding-bottom: 6px; text-align: left; color: var(--muted); }
+    th, td { padding: 4px 6px; border: 1px solid var(--line); text-align: center; white-space: nowrap; }
+    th { color: var(--muted); font-weight: 500; }
+    td .muted { display: block; font-size: 13px; }
+    .edit { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; padding: 0 16px 14px; }
+    .scroll { position: relative; overflow-x: auto; }
+    .edits th, .edits td { padding: 6px 16px; border-width: 1px 0 0; text-align: left; }
+    .edits thead th { border-top: 0; font-size: 14px; }
+    .edits tbody th { min-width: 200px; color: inherit; white-space: normal; overflow-wrap: anywhere; }
+    .edits td .muted { display: inline; }
+    .zero, .low { color: var(--low); }
+    .zero { font-weight: 700; }
+    .actions { display: grid; justify-items: start; }
     .empty { margin-top: 12px; }
     @media (max-width: 600px) {
-        th, td { padding: 6px 8px; }
-        .track { width: 32px; }
+        .columns { grid-template-columns: minmax(0, 1fr) 28px 28px 92px; gap: 8px; padding: 6px 34px 6px 8px; }
+        summary::after { right: 12px; }
+        summary .track { display: none; }
+        .months { padding: 4px 8px 12px; }
+        .edit { padding: 0 8px 12px; }
+        .edits th, .edits td { padding: 6px 8px; }
     }
 </style>
 </head>
 <body>
 <main>
+<form method="get">
+    <!-- Pressing Enter in a field uses the first button, so this keeps it from picking a date button -->
+    <button class="hidden" type="submit" tabindex="-1" aria-hidden="true">Refresh</button>
+
     <h1>Site feedback report</h1>
-    <form method="get">
+
+    <div class="row top box" id="overall_feedback">
+        <div>
+            <h2>${OVERALL_QUESTION}</h2>
+            ${overallResult}
+            <p class="muted">${renderDateRange(filters)}, ${filters.site ? escapeHtml(filters.site) : "all sites"}</p>
+        </div>
+        <div class="actions">
+            <button type="submit" name="format" value="csv">Download Data</button>
+            ${renderCheckbox("overall_feedback", "overall score")}
+        </div>
+    </div>
+
+    <div class="row">
         <label>From <input type="date" name="start" value="${filters.startDate}"></label>
         <label>To <input type="date" name="end" value="${filters.endDate}"></label>
+        <div class="quick" role="group" aria-label="Quick dates">${quickRangeButtons}</div>
+    </div>
+    <div class="row">
         <label>Site <select name="site"><option value="">All sites</option>${siteOptions}</select></label>
         <label>Minimum responses <input type="number" name="min" min="1" value="${filters.minResponses}"></label>
-        <button class="primary" type="submit">Update</button>
-        <button type="submit" name="format" value="csv">Download Data</button>
-        <label class="full">Search pages <input type="search" name="page" value="${escapeHtml(filters.pageSearch)}" placeholder="/get-help"></label>
-    </form>
+        <button class="primary" type="submit">Refresh</button>
+    </div>
 
-    <div class="cards">${totalCards}</div>
-
-    <section>
+    <section id="page_feedback">
         <h2>Pages to review</h2>
-        ${pageRows
-            ? `<div class="table"><table>
-                <thead><tr><th scope="col">Page</th><th scope="col" class="count">No</th><th scope="col" class="count">Yes</th><th scope="col">Percent yes</th></tr></thead>
-                <tbody>${pageRows}</tbody>
-            </table></div>`
-            : '<p class="empty">No pages with a &ldquo;no&rdquo; answer match. Try a different page search, a lower minimum, or a longer date range.</p>'}
+        <div class="row">
+            <label class="grow">Search pages <input type="search" name="page" value="${escapeHtml(filters.pageSearch)}" placeholder="/get-help"></label>
+            ${renderCheckbox("page_feedback", "Pages to review")}
+            <button class="primary" type="submit">Refresh</button>
+        </div>
     </section>
+</form>
 
-    <section>
-        <h2>Percent yes by month</h2>
-        ${monthRows
-            ? `<div class="table"><table>
-                <thead><tr><th scope="col">Month</th>${events.map((event) => `<th scope="col">${QUESTION_LABELS[event]}</th>`).join("")}</tr></thead>
-                <tbody>${monthRows}</tbody>
-            </table></div>`
-            : '<p class="empty">No responses match these filters.</p>'}
-    </section>
+    ${pages.length > 0
+        ? `<div class="list box">
+            <div class="columns labels" aria-hidden="true"><span>Page</span><span class="count">No</span><span class="count">Yes</span><span>Percent yes</span></div>
+            ${pages.map((page) => renderPage(page, canEdit)).join("")}
+        </div>`
+        : '<p class="empty">No pages with a &ldquo;no&rdquo; answer match. Try a different page search, a lower minimum, or a longer date range.</p>'}
+
+${renderEditedPages(editedPages)}
 </main>
 </body>
 </html>`;
